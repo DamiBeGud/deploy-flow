@@ -171,11 +171,22 @@ def _python(read, paths):
     if {"celery", "redis"}.issubset(result.service_dependencies):
         redis_worker = _redis_worker(read, readme, paths, module)
         if redis_worker:
-            worker, worker_path, worker_source = redis_worker
+            worker, worker_path, worker_source, factory = redis_worker
             result.add("workflow.worker_target", worker, worker_path, worker_source)
+            if factory:
+                factory_path, factory_source = factory
+                result.add("workflow.worker_configuration", worker, factory_path, factory_source)
             result.required_variables = ["CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "QUEUE_NAMESPACE"]
             if re.search(r"""os\.environ(?:\.get\(\s*|\[\s*)['"]API_TOKEN['"]""", source):
                 result.required_variables.append("API_TOKEN")
+
+    if "psycopg" in result.service_dependencies:
+        migration = _python_migration(read, readme, module)
+        if migration:
+            command, path, declaration, source = migration
+            _add_match(result, "workflow.migration_command", command, "README.md", readme, declaration)
+            result.add("workflow.migration_entrypoint", command, path, source)
+            result.required_variables.append("DATABASE_URL")
 
     route_nodes = {}
     for statement in scope.body:
@@ -200,6 +211,120 @@ def _python(read, paths):
     return result
 
 
+def _python_migration(read, readme, app_module):
+    package, _, _ = app_module.rpartition(".")
+    if not package:
+        return None
+    declarations = {}
+    for match in re.finditer(rf"`python[ \t]+-m[ \t]+({MODULE})`", readme, re.ASCII):
+        start = readme.rfind("\n", 0, match.start()) + 1
+        end = readme.find("\n", match.end())
+        line = readme[start:end if end != -1 else len(readme)]
+        if match[1].startswith(f"{package}.") and re.search(r"\bmigrat(?:e|es|ing|ion|ions)\b", line, re.I):
+            declarations[match[1]] = match
+    if len(declarations) != 1:
+        return None
+    module, declaration = next(iter(declarations.items()))
+    if module == app_module or len(module) > 160:
+        return None
+    path = module.replace(".", "/") + ".py"
+    source = read(path)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, RecursionError):
+        return None
+    entrypoint = any(
+        isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)
+        and isinstance(node.test.comparators[0], ast.Constant) and node.test.comparators[0].value == "__main__"
+        for node in tree.body
+    )
+    database_access = any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "psycopg" and node.func.attr == "connect"
+        for node in ast.walk(tree)
+    )
+    if entrypoint and database_access and "DATABASE_URL" in _environment_reads(tree):
+        return f"python -m {module}", path, declaration, source
+    return None
+
+
+def _environment_reads(tree):
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            target, key = node.value, node.slice
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+            target, key = node.func.value, node.args[0]
+        else:
+            continue
+        if (
+            isinstance(target, ast.Attribute) and target.attr == "environ"
+            and isinstance(target.value, ast.Name) and target.value.id == "os"
+            and isinstance(key, ast.Constant) and isinstance(key.value, str)
+        ):
+            names.add(key.value)
+    return names
+
+
+def _celery_call(node):
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Celery"
+
+
+def _worker_factory(read, worker_tree, package, factory_name):
+    # Follow one explicit repository-local import. Never import or call it.
+    imports = [
+        (stmt, alias) for stmt in worker_tree.body if isinstance(stmt, ast.ImportFrom)
+        for alias in stmt.names if (alias.asname or alias.name) == factory_name
+    ]
+    if len(imports) != 1:
+        return None
+    statement, alias = imports[0]
+    if statement.level == 1 and statement.module:
+        module = f"{package}.{statement.module}"
+    elif statement.level == 0 and statement.module and statement.module.startswith(f"{package}."):
+        module = statement.module
+    else:
+        return None
+    path = module.replace(".", "/") + ".py"
+    source = read(path)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, RecursionError):
+        return None
+    definitions = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == alias.name]
+    if len(definitions) != 1:
+        return None
+    function = definitions[0]
+    returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+    if len(returns) != 1 or returns[0] is not function.body[-1]:
+        return None
+    result = returns[0].value
+    if isinstance(result, ast.Name):
+        values = [
+            stmt.value for stmt in function.body if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == result.id
+        ]
+        result = values[0] if len(values) == 1 else None
+    if not _celery_call(result):
+        return None
+    if not any(
+        isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module == "celery"
+        and any(item.name == "Celery" and item.asname is None for item in stmt.names)
+        for stmt in tree.body
+    ):
+        return None
+    env = {kw.arg: _environment_reads(kw.value) for kw in result.keywords}
+    if (
+        "CELERY_BROKER_URL" in env.get("broker", set())
+        and "CELERY_RESULT_BACKEND" in env.get("backend", set())
+        and "QUEUE_NAMESPACE" in _environment_reads(function)
+    ):
+        return path, source
+    return None
+
+
 def _redis_worker(read, readme, paths, module):
     # Corroborate a documented worker command with a sibling Python module
     # and the Celery object consumed by the known CLI target.
@@ -219,18 +344,22 @@ def _redis_worker(read, readme, paths, module):
         tree = ast.parse(body)
     except (SyntaxError, RecursionError):
         return None
-    has_celery = any(
-        isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == "celery"
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "Celery"
-        for node in tree.body
-    )
-    if has_celery and all(name in body for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "QUEUE_NAMESPACE")):
-        return f"{worker}:celery", path, body
+    assignments = [
+        node.value for node in tree.body if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "celery"
+        )
+    ]
+    if len(assignments) != 1:
+        return None
+    call = assignments[0]
+    if _celery_call(call) and all(name in body for name in ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "QUEUE_NAMESPACE")):
+        return f"{worker}:celery", path, body, None
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and not (call.args or call.keywords):
+        if factory := _worker_factory(read, tree, package, call.func.id):
+            return f"{worker}:celery", path, body, factory
     return None
 
 

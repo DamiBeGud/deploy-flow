@@ -347,6 +347,81 @@ def test_approved_postgres_binding_is_source_and_application_scoped(tmp_path, mo
         )
 
 
+def test_python_migration_comes_from_source_with_credentials_only_binding(tmp_path, monkeypatch):
+    profile = PROFILE | {"application_id": "36d3695a-e390-4487-a15a-f6af6f40881f"}
+    binding = {
+        "application_id": profile["application_id"], "application_name": "demo",
+        "repository": "example/demo", "source_sha": IDENTITY["commit_sha"],
+        "secret_name": "demo-db", "liveness_path": "/status",
+    }
+    monkeypatch.setenv("DF_APPROVED_POSTGRES_BINDINGS", json.dumps([binding]))
+    files = PYTHON | {
+        "requirements.txt": PYTHON["requirements.txt"] + "psycopg[binary]==3.2.8\n",
+        "README.md": PYTHON["README.md"] + "Apply migrations with `python -m service.schema_update`.\n",
+        "service/schema_update.py": (
+            'import os\nimport psycopg\nif __name__ == "__main__":\n'
+            '    with psycopg.connect(os.environ["DATABASE_URL"]): pass\n'
+        ),
+    }
+    assessment = scan(tmp_path, files)
+    assert assessment["workflow"]["migration_command"] == "python -m service.schema_update"
+    assert assessment["configuration"]["required_variables"] == ["DATABASE_URL"]
+    proposed = recommend(assessment, profile, "main", 1, application_id=profile["application_id"])
+    bundle = render(assessment, proposed["intent"], profile)
+    launch = json.loads(bundle.files["Dockerfile"].rsplit("CMD ", 1)[1])
+    assert launch[3:5] == ["service.schema_update", "uvicorn"]
+    checked_manifests(bundle.files, digest=bundle.digest, namespace=profile["namespace"],
+                      application_id=profile["application_id"], registry=profile["registry"])
+
+    monkeypatch.setenv("DF_APPROVED_POSTGRES_BINDINGS", json.dumps([binding | {"migration_module": "service.other"}]))
+    assert recommend(assessment, profile, "main", 1, application_id=profile["application_id"])["generation_blocker"]
+    monkeypatch.setenv("DF_APPROVED_POSTGRES_BINDINGS", json.dumps([binding]))
+    ambiguous = scan(tmp_path, files | {"README.md": files["README.md"] + "Or migrate with `python -m service.other`.\n"})
+    assert "migration_command" not in ambiguous["workflow"]
+    assert recommend(ambiguous, profile, "main", 1, application_id=profile["application_id"])["generation_blocker"]
+
+
+def test_external_redis_detects_local_worker_factory_without_application_token(tmp_path, monkeypatch):
+    from app.analysis.platform_questions import DecisionId, redis_decisions
+
+    profile = PROFILE | {"application_id": "4374b5cc-a306-4fda-ab0b-560d8d6ed1a5"}
+    files = PYTHON | {
+        "requirements.txt": PYTHON["requirements.txt"] + "redis==5.2.1\ncelery==5.5.3\n",
+        "README.md": PYTHON["README.md"] + "Run `celery -A service.worker:celery worker --loglevel=warning --concurrency=1`.\n",
+        "service/main.py": PYTHON["service/main.py"] + '@app.get("/health/live")\ndef live(): return {}\n',
+        "service/worker.py": "from .queues import make_queue as create\ncelery = create()\n",
+        "service/queues.py": (
+            'import os\nfrom celery import Celery\ndef make_queue():\n'
+            '    instance = Celery("demo", broker=os.environ["CELERY_BROKER_URL"], '
+            'backend=os.environ["CELERY_RESULT_BACKEND"])\n'
+            '    instance.conf.task_default_queue = os.environ.get("QUEUE_NAMESPACE")\n'
+            '    return instance\n'
+        ),
+    }
+    assessment = scan(tmp_path, files)
+    assert assessment["workflow"]["worker_target"] == "service.worker:celery"
+    monkeypatch.setenv("DF_APPROVED_REDIS_BINDINGS", json.dumps([{
+        "application_id": profile["application_id"], "application_name": "demo",
+        "repository": "example/demo", "source_sha": IDENTITY["commit_sha"],
+        "worker_target": "service.worker:celery", "redis_connection_secret": "demo-redis",
+    }]))
+    decisions = redis_decisions(assessment, profile["application_id"])
+    assert not decisions.missing and DecisionId.AUTH_ENFORCEMENT not in decisions.answers
+    recommendation = recommend(assessment, profile, "main", 1, application_id=profile["application_id"])
+    bundle = render(assessment, recommendation["intent"], profile)
+    checked_manifests(bundle.files, digest=bundle.digest, namespace=profile["namespace"],
+                      application_id=profile["application_id"], registry=profile["registry"])
+    pod = yaml.safe_load(bundle.files["deploy/kubernetes/deployment.yaml"])["spec"]["template"]["spec"]
+    web, worker = pod["containers"]
+    assert worker["command"][:4] == ["celery", "-A", "service.worker:celery", "worker"]
+    assert web["env"] == worker["env"]
+    assert {entry["name"] for entry in web["env"]} == {"CELERY_BROKER_URL", "CELERY_RESULT_BACKEND"}
+    assert not pod.get("initContainers")
+
+    unverified = scan(tmp_path, files | {"service/queues.py": files["service/queues.py"].replace('backend=os.environ["CELERY_RESULT_BACKEND"]', 'backend="memory://"')})
+    assert "worker_target" not in unverified["workflow"]
+
+
 def test_generated_ephemeral_postgres_sidecar_is_exact_and_private(tmp_path, monkeypatch):
     import json
 

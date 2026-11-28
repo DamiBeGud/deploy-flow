@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from typing import Literal
 from uuid import UUID
@@ -146,7 +147,17 @@ def postgres_for_source(assessment: dict, application_id: str) -> PostgresBindin
     ):
         return None
     if binding.runtime == "python":
-        return binding if binding.migration_module else None
+        # The binding supplies credentials. Keep an explicitly registered legacy
+        # module usable, but require agreement when the source declares one.
+        command = assessment.get("workflow", {}).get("migration_command")
+        if command is None:
+            return binding if binding.migration_module else None
+        if not isinstance(command, str):
+            return None
+        match = re.fullmatch(r"python -m ([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+)", command, re.ASCII)
+        if not match or len(match[1]) > 160 or binding.migration_module not in {None, match[1]}:
+            return None
+        return binding.model_copy(update={"migration_module": match[1]})
     start = (assessment.get("runtime", {}).get("command") or "").split()
     return binding if " ".join(binding.migration(start)) == assessment.get("workflow", {}).get("migration_command") else None
 

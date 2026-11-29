@@ -247,6 +247,7 @@ def test_study_api_scopes_concurrent_starts_and_preserves_worker_retry(monkeypat
     "tokened", "unbound_token_reference", "missing_without_questions",
     "another_decision", "rotation_open", "rotation_approved", "binding_changed",
     "access_policy_missing", "access_policy_wrong_source", "access_policy_changed",
+    "token_free_approved", "token_free_policy_changed", "token_free_genuine_conflict",
 ])
 def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch, scenario):
     application, pin = source()
@@ -279,6 +280,7 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
         DecisionId.DOCKERFILE, DecisionId.WORKFLOW,
     ]
     missing_access = scenario in {"access_policy_missing", "access_policy_wrong_source"}
+    token_free_approved = scenario.startswith("token_free_")
     token_configured = missing_access or scenario in {
         "tokened", "rotation_open", "rotation_approved", "access_policy_changed",
     }
@@ -288,6 +290,8 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
     asked = list(known)
     if token_configured and scenario != "access_policy_missing":
         asked.append(DecisionId.AUTH_ENFORCEMENT)
+    if token_free_approved:
+        asked.extend([DecisionId.TOKEN_REFERENCE, DecisionId.TOKEN_ROTATION, DecisionId.AUTH_ENFORCEMENT])
     unresolved = set()
     binding_missing = scenario in {
         "missing_binding", "wrong_source", "missing_without_questions", "unbound_token_reference",
@@ -304,7 +308,7 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
     if scenario == "security_question":
         asked.append(DecisionId.AUTH_ENFORCEMENT)
         unresolved.add(DecisionId.AUTH_ENFORCEMENT)
-    if scenario == "another_decision":
+    if scenario in {"another_decision", "token_free_genuine_conflict"}:
         asked.append(DecisionId.OTHER)
         unresolved.add(DecisionId.OTHER)
     if scenario in {"rotation_open", "rotation_approved"}:
@@ -332,6 +336,8 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
     }
     if token_configured and scenario != "access_policy_missing":
         monkeypatch.setenv("DF_APPROVED_ACCESS_POLICIES", json.dumps([policy]))
+    if token_free_approved:
+        monkeypatch.setenv("DF_APPROVED_ACCESS_POLICIES", json.dumps([policy | {"authentication": "none"}]))
 
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w:gz") as tar:
@@ -399,6 +405,10 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
                     "readiness_path": "/status", "liveness_path": "/health/live", "authentication": "none",
                 },
             }
+        elif token_free_approved:
+            token_topics = {DecisionId.TOKEN_REFERENCE, DecisionId.TOKEN_ROTATION, DecisionId.AUTH_ENFORCEMENT}
+            assert {item["decision_id"] for item in context if item["availability"] == "not_applicable"} == token_topics
+            assert auth["approved_policy"]["authentication"] == "none"
         else:
             assert auth["availability"] == "unresolved" and "approved_policy" not in auth
         questions = [
@@ -454,8 +464,11 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
             assert resolutions[DecisionId.QUEUE_NAMESPACE]["value"] == f"q-{pin.application_id.hex}"
         assert "test-study-redis" not in json.dumps(resolutions)
         assert "test-study-api-token" not in json.dumps(resolutions)
-        if token_configured and not missing_access:
+        if (token_configured and not missing_access) or token_free_approved:
             assert resolutions[DecisionId.AUTH_ENFORCEMENT]["origin"] == "approved_access_policy"
+        if token_free_approved:
+            assert resolutions[DecisionId.TOKEN_REFERENCE]["value"] == "approved_internal_without_application_token"
+            assert resolutions[DecisionId.TOKEN_ROTATION]["origin"] == "approved_access_policy"
         if missing_access:
             assert DecisionId.AUTH_ENFORCEMENT in provenance["deployment_decision_missing"]
         if scenario in {"rotation_open", "security_question"}:
@@ -489,7 +502,7 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
             binding, = json.loads(os.environ["DF_APPROVED_REDIS_BINDINGS"])
             binding["redis_connection_secret"] = "test-replacement-redis"
             monkeypatch.setenv("DF_APPROVED_REDIS_BINDINGS", json.dumps([binding]))
-        if scenario == "access_policy_changed":
+        if scenario in {"access_policy_changed", "token_free_policy_changed"}:
             monkeypatch.setenv("DF_APPROVED_ACCESS_POLICIES", "[]")
         response = client.post(
             f"{endpoint}/infrastructure-plans",
@@ -499,7 +512,9 @@ def test_study_worker_and_shared_redis_binding_roundtrip_through_api(monkeypatch
                 "intent_version": saved.json()["version"], "environment_profile_id": "local-k3s",
             },
         )
-    if binding_missing or missing_access or scenario in {"binding_changed", "access_policy_changed", "unsupported_python"}:
+    if binding_missing or missing_access or scenario in {
+        "binding_changed", "access_policy_changed", "token_free_policy_changed", "unsupported_python",
+    }:
         assert response.status_code == 409
         assert "missing or changed" in response.json()["detail"]
         return

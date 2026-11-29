@@ -21,7 +21,7 @@ class AccessPolicyBinding(BaseModel):
     profile_id: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
     namespace: str = Field(pattern=r"^[a-z][a-z0-9-]{0,62}$")
     exposure: Literal["internal"]
-    authentication: Literal["application_bearer"]
+    authentication: Literal["application_bearer", "none"]
     probe_authentication: Literal["none"]
     readiness_path: str = Field(pattern=r"^/[A-Za-z0-9/_-]*$", max_length=255)
     liveness_path: str = Field(pattern=r"^/[A-Za-z0-9/_-]*$", max_length=255)
@@ -59,11 +59,15 @@ def access_policy_for_source(
     binding = matches[0]
     source = assessment.get("repository", {})
     slug = f"{source.get('owner', '')}/{source.get('name', '')}".lower()
+    configuration = assessment.get("configuration", {})
+    requires_token = "API_TOKEN" in configuration.get("required_variables", [])
+    declares_token = requires_token or "API_TOKEN" in configuration.get("optional_variables", [])
     if (
         slug != binding.repository
         or source.get("commit_sha") != binding.source_sha
         or assessment.get("application", {}).get("name") != binding.application_name
-        or "API_TOKEN" not in assessment.get("configuration", {}).get("required_variables", [])
+        or (binding.authentication == "application_bearer" and not requires_token)
+        or (binding.authentication == "none" and declares_token)
     ):
         raise AccessPolicyError("access_policy_source_mismatch")
     return binding

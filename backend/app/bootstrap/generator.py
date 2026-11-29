@@ -170,12 +170,18 @@ def render(assessment: dict, intent: dict, profile: dict) -> GeneratedBundle:
         )
     except AccessPolicyError as exc:
         raise PlanError(str(exc)) from exc
-    if access and (
-        not (token or (redis and redis.api_token_secret) or (postgres and postgres.api_token))
-        or intent["connectivity"]["exposure"]["kind"] != access.exposure
-        or (health, liveness) != (access.readiness_path, access.liveness_path)
-    ):
-        raise PlanError("approved_access_policy_mismatch")
+    if access:
+        has_token_binding = bool(token or (redis and redis.api_token_secret) or (postgres and postgres.api_token))
+        if (
+            has_token_binding != (access.authentication == "application_bearer")
+            or intent["connectivity"]["exposure"]["kind"] != access.exposure
+            or (health, liveness) != (access.readiness_path, access.liveness_path)
+            or (access.authentication == "none" and (
+                not (redis and redis.redis_connection_secret)
+                or "API_TOKEN" in intent["connectivity"].get("environment", {})
+            ))
+        ):
+            raise PlanError("approved_access_policy_mismatch")
     image = build["image"]
     if not image.startswith(profile["registry"].rstrip("/") + "/"):
         raise PlanError("image_registry_denied")

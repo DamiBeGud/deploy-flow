@@ -500,6 +500,7 @@ def test_reviewed_pr_policy_only_permits_the_original_merge():
 ])
 def test_redis_worker_and_verified_image_binding(tmp_path, monkeypatch, managed, token_secret, connection_secret):
 
+    from app.analysis.platform_questions import TOKEN_DECISIONS, redis_decisions
     from app.bootstrap import redis
     from app.deployments.release import bind_verified_image
 
@@ -569,6 +570,33 @@ def test_redis_worker_and_verified_image_binding(tmp_path, monkeypatch, managed,
         with pytest.raises(PlanError, match="approved_redis_binding_mismatch"):
             render(assessment, intent, profile)
         del intent["connectivity"]["environment"]["CELERY_BROKER_URL"]
+        if not token_secret:
+            assert set(TOKEN_DECISIONS).isdisjoint(redis_decisions(assessment, profile["application_id"]).answers)
+            access = {key: value[key] for key in ("application_id", "application_name", "repository", "source_sha")}
+            access.update(
+                profile_id=profile["id"], namespace=profile["namespace"], exposure="internal",
+                authentication="none", probe_authentication="none",
+                readiness_path="/status", liveness_path="/health/live",
+            )
+            monkeypatch.setenv("DF_APPROVED_ACCESS_POLICIES", json.dumps([access]))
+            decisions = redis_decisions(assessment, profile["application_id"])
+            assert {choice for choice, (status, _) in decisions.answers.items() if status == "not_applicable"} == set(
+                TOKEN_DECISIONS,
+            )
+            for variable_group in ("required_variables", "optional_variables"):
+                conflicting = assessment | {"configuration": assessment["configuration"] | {
+                    variable_group: assessment["configuration"][variable_group] + ["API_TOKEN"],
+                }}
+                assert set(TOKEN_DECISIONS).isdisjoint(redis_decisions(conflicting, profile["application_id"]).answers)
+                with pytest.raises(PlanError, match="^(access_policy_source_mismatch|native_service_requires_configuration_bindings)$"):
+                    render(conflicting, intent, profile)
+            for change in (
+                {"exposure": {"kind": "external"}},
+                {"health_path": "/alternate"},
+                {"environment": {"API_TOKEN": "outside-source"}},
+            ):
+                with pytest.raises(PlanError, match="^approved_access_policy_mismatch$"):
+                    render(assessment, intent | {"connectivity": intent["connectivity"] | change}, profile)
     bundle = render(assessment, intent, profile)
     release = bind_verified_image(
         bundle_files=bundle.files, bundle_digest=bundle.digest, image_binding=bundle.validation["image_binding"],

@@ -42,6 +42,8 @@ CATALOG = {
     DecisionId.OTHER: ("deployment.other", "A deployment decision outside this catalog or one that cannot be classified"),
 }
 
+TOKEN_DECISIONS = (DecisionId.TOKEN_REFERENCE, DecisionId.TOKEN_ROTATION, DecisionId.AUTH_ENFORCEMENT)
+
 
 @dataclass(frozen=True)
 class DecisionSnapshot:
@@ -100,20 +102,24 @@ def redis_decisions(assessment: dict, application_id: str) -> DecisionSnapshot:
             answers[DecisionId.TOKEN_REFERENCE] = ("provided", "kubernetes_secret_reference")
             if binding.api_token_lifecycle:
                 answers[DecisionId.TOKEN_ROTATION] = ("provided", binding.api_token_lifecycle)
-            if needs_token:
-                try:
-                    candidate = access_policy_for_source(
-                        assessment, application_id, profile_id=LOCAL_PROFILE_ID,
-                        namespace=LOCAL_PROFILE_NAMESPACE,
-                    )
-                except AccessPolicyError:
-                    candidate = None
-                review = assessment.get("review", {})
-                readiness = review.get("health_path")
-                liveness = review.get("liveness_path") or readiness
-                if candidate and (candidate.readiness_path, candidate.liveness_path) == (readiness, liveness):
-                    access_policy = candidate
-                    answers[DecisionId.AUTH_ENFORCEMENT] = ("provided", candidate.authentication)
+        try:
+            candidate = access_policy_for_source(
+                assessment, application_id, profile_id=LOCAL_PROFILE_ID,
+                namespace=LOCAL_PROFILE_NAMESPACE,
+            )
+        except AccessPolicyError:
+            candidate = None
+        review = assessment.get("review", {})
+        readiness = review.get("health_path")
+        liveness = review.get("liveness_path") or readiness
+        if candidate and (candidate.readiness_path, candidate.liveness_path) == (readiness, liveness):
+            if binding.api_token_secret and candidate.authentication == "application_bearer":
+                access_policy = candidate
+                answers[DecisionId.AUTH_ENFORCEMENT] = ("provided", candidate.authentication)
+            elif not binding.api_token_secret and candidate.authentication == "none":
+                access_policy = candidate
+                for choice in TOKEN_DECISIONS:
+                    answers[choice] = ("not_applicable", "approved_internal_without_application_token")
 
     missing = tuple(choice for choice in required if choice not in answers)
     payload = {
@@ -134,7 +140,9 @@ def resolve_decisions(document: dict, snapshot: DecisionSnapshot) -> list[dict]:
             availability, value = answer
             question["required"] = False
             origin = "deployment_renderer"
-            if availability == "provided":
+            if availability == "not_applicable":
+                origin = "approved_access_policy"
+            elif availability == "provided":
                 origin = "approved_access_policy" if decision == DecisionId.AUTH_ENFORCEMENT else "approved_redis_binding"
             resolutions.append({
                 "question_id": question["id"], "decision_id": decision, "field_path": question["field_path"],

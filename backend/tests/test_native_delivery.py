@@ -89,6 +89,29 @@ def scan(tmp_path: Path, files: dict[str, str]):
     return Scanner(tmp_path).scan(repository=IDENTITY, application_name="demo").document
 
 
+@pytest.mark.parametrize("method", ("get", "post"))
+def test_fastapi_statusz_requires_a_literal_get_route(tmp_path, method):
+    assessment = scan(tmp_path, PYTHON | {
+        "service/main.py": PYTHON["service/main.py"].replace(
+            '@app.get("/status")', f'@app.{method}("/statusz")',
+        ),
+        "README.md": PYTHON["README.md"] + "\n`GET /statusz` serves readiness.\n",
+    })
+    result = recommend(assessment, PROFILE, "main", 1)
+    if method == "post":
+        assert "/statusz" not in assessment["health_checks"]
+        assert result["generation_blocker"]
+        return
+
+    assert assessment["health_checks"] == ["/statusz"]
+    assert result["generation_blocker"] is None
+    bundle = render(assessment, result["intent"], PROFILE)
+    deployment = yaml.safe_load(bundle.files["deploy/kubernetes/deployment.yaml"])
+    web, = deployment["spec"]["template"]["spec"]["containers"]
+    assert web["readinessProbe"]["httpGet"]["path"] == "/statusz"
+    assert web["livenessProbe"]["httpGet"]["path"] == "/statusz"
+
+
 @pytest.mark.parametrize(
     ("files", "family", "port", "probe", "commands", "image_tag"),
     [

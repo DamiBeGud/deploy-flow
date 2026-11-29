@@ -11,7 +11,7 @@ from pathlib import Path
 
 # Template input is restricted to these path segments, ports and probe routes.
 MODULE = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
-PROBES = ("/ready", "/health/ready", "/healthz", "/health", "/status", "/health/live", "/live")
+PROBES = ("/ready", "/health/ready", "/healthz", "/health", "/status", "/statusz", "/health/live", "/live")
 
 
 @dataclass(frozen=True)
